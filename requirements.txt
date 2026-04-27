@@ -2,3 +2,4 @@ fastapi==0.135.2
 uvicorn==0.42.0
 python-dotenv==1.2.2
 pydantic==2.12.5
+google-genai==1.73.1

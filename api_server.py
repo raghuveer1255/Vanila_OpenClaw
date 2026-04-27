@@ -2,7 +2,15 @@
 Local HTTP server that mimics both the Anthropic Messages API and the
 OpenAI Chat Completions API (same format ollama uses).
 
-Backend: local Claude CLI binary — no Anthropic API key required.
+Backends:
+  - claude-cli  : local Claude CLI binary — no Anthropic API key required
+  - gemini-*    : Google Gemini API — requires GEMINI_API_KEY in .env
+
+Routing: model name in the request determines the backend.
+  "claude-cli"         → Claude CLI subprocess
+  "gemini-2.0-flash"   → Gemini API
+  "gemini-1.5-pro"     → Gemini API
+  (any "gemini-*")     → Gemini API
 
 Configure any Anthropic-compatible client:
   Base URL : http://localhost:8000
@@ -44,7 +52,7 @@ log = logging.getLogger(__name__)
 
 load_dotenv(Path(__file__).parent / ".env")
 
-app = FastAPI(title="Claude CLI API Proxy", version="2.0.0")
+app = FastAPI(title="Multi-Backend AI Proxy", version="3.0.0")
 
 # ---------------------------------------------------------------------------
 # API key — generated once, saved to .env, reused on every restart
@@ -64,6 +72,18 @@ def _get_or_create_api_key() -> str:
 
 
 API_KEY: str = _get_or_create_api_key()
+GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+]
+
+
+def _is_gemini(model: str) -> bool:
+    return model.startswith("gemini-")
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +135,7 @@ def _require_api_key(x_api_key: str | None, authorization: str | None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Claude CLI bridge
+# Shared content helpers
 # ---------------------------------------------------------------------------
 
 def _content_to_str(content: str | list[Any] | None) -> str:
@@ -129,6 +149,10 @@ def _content_to_str(content: str | list[Any] | None) -> str:
         if isinstance(block, dict) and block.get("type") == "text"
     )
 
+
+# ---------------------------------------------------------------------------
+# Claude CLI backend
+# ---------------------------------------------------------------------------
 
 def _build_prompt_anthropic(messages: list[MessageParam], system: str | list[Any] | None) -> str:
     parts: list[str] = []
@@ -174,6 +198,68 @@ def _run_claude(prompt: str) -> tuple[str, int, int]:
 
 
 # ---------------------------------------------------------------------------
+# Gemini backend
+# ---------------------------------------------------------------------------
+
+def _build_gemini_contents(messages: list, system_text: str | None = None) -> tuple[list, str | None]:
+    """Convert messages to Gemini contents format. Returns (contents, system_instruction)."""
+    contents = []
+    for msg in messages:
+        role = msg.role
+        text = _content_to_str(msg.content)
+        if role == "system":
+            continue
+        gemini_role = "user" if role == "user" else "model"
+        contents.append({"role": gemini_role, "parts": [{"text": text}]})
+    return contents, system_text
+
+
+def _run_gemini(model: str, contents: list, system_instruction: str | None, max_tokens: int) -> tuple[str, int, int]:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY not set in .env")
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+
+    config = types.GenerateContentConfig(
+        max_output_tokens=max_tokens,
+        system_instruction=system_instruction,
+    )
+
+    response = client.models.generate_content(
+        model=model,
+        contents=contents,
+        config=config,
+    )
+
+    output = response.text or ""
+    input_tokens = response.usage_metadata.prompt_token_count or max(1, sum(
+        len(_content_to_str(c.get("parts", [{}])[0].get("text", ""))) for c in contents
+    ))
+    output_tokens = response.usage_metadata.candidates_token_count or max(1, len(output.split()))
+
+    return output, input_tokens, output_tokens
+
+
+# ---------------------------------------------------------------------------
+# Unified inference dispatcher
+# ---------------------------------------------------------------------------
+
+def _infer(model: str, prompt_or_contents: str | list, max_tokens: int = 1024,
+           system: str | None = None) -> tuple[str, int, int]:
+    if _is_gemini(model):
+        contents = prompt_or_contents if isinstance(prompt_or_contents, list) else [
+            {"role": "user", "parts": [{"text": prompt_or_contents}]}
+        ]
+        return _run_gemini(model, contents, system, max_tokens)
+    else:
+        prompt = prompt_or_contents if isinstance(prompt_or_contents, str) else str(prompt_or_contents)
+        return _run_claude(prompt)
+
+
+# ---------------------------------------------------------------------------
 # SSE streaming helpers
 # ---------------------------------------------------------------------------
 
@@ -203,7 +289,6 @@ async def _stream_anthropic(output: str, model: str, input_tokens: int, output_t
         "content_block": {"type": "text", "text": ""},
     })
 
-    # Send text in ~20-char chunks to simulate streaming
     chunk_size = 20
     for i in range(0, len(output), chunk_size):
         yield sse("content_block_delta", {
@@ -213,13 +298,11 @@ async def _stream_anthropic(output: str, model: str, input_tokens: int, output_t
         })
 
     yield sse("content_block_stop", {"type": "content_block_stop", "index": 0})
-
     yield sse("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": "end_turn", "stop_sequence": None},
         "usage": {"output_tokens": output_tokens},
     })
-
     yield sse("message_stop", {"type": "message_stop"})
 
 
@@ -236,15 +319,12 @@ async def _stream_openai(output: str, model: str, completion_id: str) -> AsyncIt
         }
         return f"data: {json.dumps(payload)}\n\n"
 
-    # Role chunk
     yield chunk({"role": "assistant", "content": ""})
 
-    # Content chunks (~20 chars each)
     chunk_size = 20
     for i in range(0, len(output), chunk_size):
         yield chunk({"content": output[i:i + chunk_size]})
 
-    # Finish
     yield chunk({}, finish_reason="stop")
     yield "data: [DONE]\n\n"
 
@@ -265,19 +345,25 @@ async def create_message(
     raw = await request.body()
     log.debug("ANTHROPIC_RAW_REQUEST: %s", raw.decode())
 
-    prompt = _build_prompt_anthropic(body.messages, body.system)
-    log.debug("PROMPT: %s", prompt[:500])
+    system_text = _content_to_str(body.system) if isinstance(body.system, list) else body.system
+
+    if _is_gemini(body.model):
+        contents, _ = _build_gemini_contents(body.messages, system_text)
+        infer_args = (body.model, contents, body.max_tokens, system_text)
+    else:
+        prompt = _build_prompt_anthropic(body.messages, body.system)
+        infer_args = (body.model, prompt, body.max_tokens, None)
+
+    log.debug("BACKEND: %s", "gemini" if _is_gemini(body.model) else "claude-cli")
 
     try:
-        output_text, input_tokens, output_tokens = _run_claude(prompt)
-    except RuntimeError as exc:
-        log.error("CLAUDE_CLI_ERROR: %s", exc)
-        raise HTTPException(
-            status_code=500,
-            detail={"type": "api_error", "message": str(exc)},
-        )
+        output_text, input_tokens, output_tokens = _infer(*infer_args)
+    except Exception as exc:
+        log.error("BACKEND_ERROR: %s", exc)
+        status = 429 if "429" in str(exc) or "Too Many Requests" in str(exc) else 500
+        raise HTTPException(status_code=status, detail={"type": "api_error", "message": str(exc)})
 
-    log.debug("CLAUDE_OUTPUT: %s", output_text[:500])
+    log.debug("OUTPUT: %s", output_text[:500])
 
     if body.stream:
         return StreamingResponse(
@@ -314,19 +400,27 @@ async def chat_completions(
     raw = await request.body()
     log.debug("OPENAI_RAW_REQUEST: %s", raw.decode())
 
-    prompt = _build_prompt_openai(body.messages)
-    log.debug("PROMPT: %s", prompt[:500])
+    max_tokens = body.max_tokens or 1024
+
+    if _is_gemini(body.model):
+        system_msgs = [m for m in body.messages if m.role == "system"]
+        system_text = " ".join(_content_to_str(m.content) for m in system_msgs) or None
+        contents, _ = _build_gemini_contents(body.messages, system_text)
+        infer_args = (body.model, contents, max_tokens, system_text)
+    else:
+        prompt = _build_prompt_openai(body.messages)
+        infer_args = (body.model, prompt, max_tokens, None)
+
+    log.debug("BACKEND: %s", "gemini" if _is_gemini(body.model) else "claude-cli")
 
     try:
-        output_text, input_tokens, output_tokens = _run_claude(prompt)
-    except RuntimeError as exc:
-        log.error("CLAUDE_CLI_ERROR: %s", exc)
-        raise HTTPException(
-            status_code=500,
-            detail={"error": {"message": str(exc), "type": "api_error"}},
-        )
+        output_text, input_tokens, output_tokens = _infer(*infer_args)
+    except Exception as exc:
+        log.error("BACKEND_ERROR: %s", exc)
+        status = 429 if "429" in str(exc) or "Too Many Requests" in str(exc) else 500
+        raise HTTPException(status_code=status, detail={"error": {"message": str(exc), "type": "api_error"}})
 
-    log.debug("CLAUDE_OUTPUT: %s", output_text[:500])
+    log.debug("OUTPUT: %s", output_text[:500])
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
@@ -368,17 +462,24 @@ async def list_models(
     authorization: str | None = Header(default=None),
 ) -> dict:
     _require_api_key(x_api_key, authorization)
-    return {
-        "object": "list",
-        "data": [
-            {"id": "claude-cli", "object": "model", "created": 1700000000, "owned_by": "local"},
-        ],
-    }
+    models = [
+        {"id": "claude-cli", "object": "model", "created": 1700000000, "owned_by": "local"},
+    ]
+    if GEMINI_API_KEY:
+        for m in GEMINI_MODELS:
+            models.append({"id": m, "object": "model", "created": 1700000000, "owned_by": "google"})
+    return {"object": "list", "data": models}
 
 
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "backend": "claude-cli"}
+    return {
+        "status": "ok",
+        "backends": {
+            "claude-cli": "available",
+            "gemini": "available" if GEMINI_API_KEY else "no key",
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -387,17 +488,23 @@ async def health() -> dict:
 
 if __name__ == "__main__":
     print("\n" + "=" * 60)
-    print("  Claude CLI API Proxy  (Anthropic + OpenAI/Ollama format)")
+    print("  Multi-Backend AI Proxy  (Claude CLI + Gemini)")
     print("=" * 60)
     print(f"  Base URL : http://localhost:8000")
     print(f"  API Key  : {API_KEY}")
     print()
-    print("  Anthropic-compatible (OpenClaw anthropic-messages):")
-    print(f"    POST http://localhost:8000/v1/messages")
+    print("  Backends:")
+    print("    claude-cli        → local Claude CLI")
+    if GEMINI_API_KEY:
+        for m in GEMINI_MODELS:
+            print(f"    {m:<22} → Google Gemini API")
+    else:
+        print("    gemini-*          → NOT available (GEMINI_API_KEY missing)")
     print()
-    print("  OpenAI-compatible  (OpenClaw openai / ollama-style):")
-    print(f"    POST http://localhost:8000/v1/chat/completions")
-    print()
-    print("  Both endpoints support stream:true (SSE)")
+    print("  Endpoints:")
+    print("    POST /v1/messages           (Anthropic format)")
+    print("    POST /v1/chat/completions   (OpenAI/ollama format)")
+    print("    GET  /v1/models")
+    print("    GET  /health")
     print("=" * 60 + "\n")
     uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
